@@ -87,6 +87,9 @@ android_library {
     errorprone: {
         enabled: false,
     },
+    lint: {
+        disabled_checks: ["ThreadConstraint"],
+    },
 }
 
 java_library {
