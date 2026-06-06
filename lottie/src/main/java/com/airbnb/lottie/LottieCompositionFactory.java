@@ -10,6 +10,7 @@ import android.content.res.Resources;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Typeface;
+import android.os.Looper;
 import android.util.Base64;
 
 import androidx.annotation.Nullable;
@@ -40,6 +41,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.ZipEntry;
@@ -60,11 +62,12 @@ import okio.Source;
 public class LottieCompositionFactory {
 
   /**
-   * Keep a map of cache keys to in-progress tasks and return them for new requests.
-   * Without this, simultaneous requests to parse a composition will trigger multiple parallel
-   * parse tasks prior to the cache getting populated.
+   * Keep a thread-safe map of cache keys to in-progress tasks and return them for new requests.
+   * This prevents simultaneous requests from triggering multiple parallel parse tasks and
+   * ensures safety when accessed from different UI threads (e.g., main vs. per-window UI thread).
    */
-  private static final Map<String, LottieTask<LottieComposition>> taskCache = new HashMap<>();
+  private static final Map<String, LottieTask<LottieComposition>> taskCache =
+    new ConcurrentHashMap<>();
   private static final Set<LottieTaskIdleListener> taskIdleListeners = new HashSet<>();
 
   /**
@@ -110,6 +113,11 @@ public class LottieCompositionFactory {
     taskIdleListeners.remove(listener);
   }
 
+  public static LottieTask<LottieComposition> fromUrl(final Context context, final String url, @Nullable final String cacheKey) {
+    // App can override {@link Context#getMainLooper()} to support lottie view on per-window ui thread.
+    return fromUrl(context, context.getMainLooper(), url, cacheKey);
+  }
+
   /**
    * Fetch an animation from an http url. Once it is downloaded once, Lottie will cache the file to disk for
    * future use. Because of this, you may call `fromUrl` ahead of time to warm the cache if you think you
@@ -118,7 +126,7 @@ public class LottieCompositionFactory {
    * To skip the cache, add null as a third parameter.
    */
   public static LottieTask<LottieComposition> fromUrl(final Context context, final String url) {
-    return fromUrl(context, url, "url_" + url);
+    return fromUrl(context, context.getMainLooper(), url, "url_" + url);
   }
 
   /**
@@ -126,8 +134,9 @@ public class LottieCompositionFactory {
    * future use. Because of this, you may call `fromUrl` ahead of time to warm the cache if you think you
    * might need an animation in the future.
    */
-  public static LottieTask<LottieComposition> fromUrl(final Context context, final String url, @Nullable final String cacheKey) {
-    return cache(cacheKey, () -> {
+  public static LottieTask<LottieComposition> fromUrl(
+      final Context context, final Looper uiLooper, final String url, @Nullable final String cacheKey) {
+    return cache(uiLooper, cacheKey, () -> {
       LottieResult<LottieComposition> result = L.networkFetcher(context).fetchSync(context, url, cacheKey);
       if (cacheKey != null && result.getValue() != null) {
         LottieCompositionCache.getInstance().put(cacheKey, result.getValue());
@@ -172,11 +181,16 @@ public class LottieCompositionFactory {
    * <p>
    * To skip the cache, add null as a third parameter.
    *
-   * @see #fromZipStream(ZipInputStream, String)
+   * @see #fromZipStream(Context, ZipInputStream, String)
    */
   public static LottieTask<LottieComposition> fromAsset(Context context, final String fileName) {
     String cacheKey = "asset_" + fileName;
     return fromAsset(context, fileName, cacheKey);
+  }
+
+  public static LottieTask<LottieComposition> fromAsset(Context context, final String fileName, final String cacheKey) {
+    // App can override {@link Context#getMainLooper()} to support lottie view on per-window ui thread.
+    return fromAsset(context, context.getMainLooper(), fileName, cacheKey);
   }
 
   /**
@@ -186,12 +200,12 @@ public class LottieCompositionFactory {
    * <p>
    * Pass null as the cache key to skip the cache.
    *
-   * @see #fromZipStream(ZipInputStream, String)
+   * @see #fromZipStream(Context, ZipInputStream, String)
    */
-  public static LottieTask<LottieComposition> fromAsset(Context context, final String fileName, @Nullable final String cacheKey) {
+  public static LottieTask<LottieComposition> fromAsset(Context context, Looper uiLooper, final String fileName, @Nullable final String cacheKey) {
     // Prevent accidentally leaking an Activity.
     final Context appContext = context.getApplicationContext();
-    return cache(cacheKey, () -> fromAssetSync(appContext, fileName, cacheKey), null);
+    return cache(uiLooper, cacheKey, () -> fromAssetSync(appContext, fileName, cacheKey), null);
   }
 
   /**
@@ -261,10 +275,12 @@ public class LottieCompositionFactory {
    * Pass null as the cache key to skip caching.
    */
   public static LottieTask<LottieComposition> fromRawRes(Context context, @RawRes final int rawRes, @Nullable final String cacheKey) {
+    // App can override {@link Context#getMainLooper()} to support lottie view on per-window ui thread.
+    final Looper uiLooper = context.getMainLooper();
     // Prevent accidentally leaking an Activity.
     final WeakReference<Context> contextRef = new WeakReference<>(context);
     final Context appContext = context.getApplicationContext();
-    return cache(cacheKey, () -> {
+    return cache(uiLooper, cacheKey, () -> {
       @Nullable Context originalContext = contextRef.get();
       Context context1 = originalContext != null ? originalContext : appContext;
       return fromRawResSync(context1, rawRes, cacheKey);
@@ -330,11 +346,22 @@ public class LottieCompositionFactory {
     return nightModeMasked == Configuration.UI_MODE_NIGHT_YES;
   }
 
+  public static LottieTask<LottieComposition> fromJsonInputStream(final Context context, final InputStream stream, @Nullable final String cacheKey) {
+    // App can override {@link Context#getMainLooper()} to support lottie view on per-window ui thread.
+    return fromJsonInputStream(context.getMainLooper(), stream, cacheKey);
+  }
+
   /**
    * Auto-closes the stream.
    *
    * @see #fromJsonInputStreamSync(InputStream, String, boolean)
    */
+  public static LottieTask<LottieComposition> fromJsonInputStream(final Looper uiLooper, final InputStream stream, @Nullable final String cacheKey) {
+    // App can override {@link Context#getMainLooper()} to support lottie view on per-window ui thread.
+    return cache(uiLooper, cacheKey, () -> fromJsonInputStreamSync(stream, cacheKey), () -> closeQuietly(stream));
+  }
+
+  @Deprecated
   public static LottieTask<LottieComposition> fromJsonInputStream(final InputStream stream, @Nullable final String cacheKey) {
     return cache(cacheKey, () -> fromJsonInputStreamSync(stream, cacheKey), () -> closeQuietly(stream));
   }
@@ -342,6 +369,7 @@ public class LottieCompositionFactory {
   /**
    * @see #fromJsonInputStreamSync(InputStream, String, boolean)
    */
+  @Deprecated
   public static LottieTask<LottieComposition> fromJsonInputStream(final InputStream stream, @Nullable final String cacheKey, boolean close) {
     return cache(cacheKey, () -> fromJsonInputStreamSync(stream, cacheKey, close), () -> {
       if (close) {
@@ -391,8 +419,14 @@ public class LottieCompositionFactory {
   /**
    * @see #fromJsonStringSync(String, String)
    */
+  @Deprecated
   public static LottieTask<LottieComposition> fromJsonString(final String json, @Nullable final String cacheKey) {
     return cache(cacheKey, () -> fromJsonStringSync(json, cacheKey), null);
+  }
+
+  public static LottieTask<LottieComposition> fromJsonString(final Context context, final String json, @Nullable final String cacheKey) {
+    // App can override {@link Context#getMainLooper()} to support lottie view on per-window ui thread.
+    return cache(context.getMainLooper(), cacheKey, () -> fromJsonStringSync(json, cacheKey), null);
   }
 
   /**
@@ -405,6 +439,7 @@ public class LottieCompositionFactory {
     return fromJsonSourceSync(source(stream), cacheKey);
   }
 
+  @Deprecated
   public static LottieTask<LottieComposition> fromJsonSource(final Source source, @Nullable final String cacheKey) {
     return cache(cacheKey, () -> fromJsonSourceSync(source, cacheKey), () -> Utils.closeQuietly(source));
   }
@@ -420,6 +455,7 @@ public class LottieCompositionFactory {
     return fromJsonReaderSyncInternal(JsonReader.of(buffer(source)), cacheKey, close);
   }
 
+  @Deprecated
   public static LottieTask<LottieComposition> fromJsonReader(final JsonReader reader, @Nullable final String cacheKey) {
     return cache(cacheKey, () -> fromJsonReaderSync(reader, cacheKey), () -> Utils.closeQuietly(reader));
   }
@@ -460,6 +496,7 @@ public class LottieCompositionFactory {
    * In this overload, embedded fonts will NOT be parsed. If your zip file has custom fonts, use the overload
    * that takes Context as the first parameter.
    */
+  @Deprecated
   public static LottieTask<LottieComposition> fromZipStream(final ZipInputStream inputStream, @Nullable final String cacheKey) {
     return fromZipStream(null, inputStream, cacheKey);
   }
@@ -476,7 +513,9 @@ public class LottieCompositionFactory {
    * @see #fromZipStreamSync(Context, ZipInputStream, String)
    */
   public static LottieTask<LottieComposition> fromZipStream(Context context, final ZipInputStream inputStream, @Nullable final String cacheKey) {
-    return cache(cacheKey, () -> fromZipStreamSync(context, inputStream, cacheKey), () -> closeQuietly(inputStream));
+    // App can override {@link Context#getMainLooper()} to support lottie view on per-window ui thread.
+    Looper uiLooper = context != null ? context.getMainLooper() : Looper.getMainLooper();
+    return cache(uiLooper, cacheKey, () -> fromZipStreamSync(context, inputStream, cacheKey), () -> closeQuietly(inputStream));
   }
 
   /**
@@ -484,7 +523,9 @@ public class LottieCompositionFactory {
    */
   public static LottieTask<LottieComposition> fromZipStream(Context context, final ZipInputStream inputStream,
       @Nullable final String cacheKey, boolean close) {
-    return cache(cacheKey, () -> fromZipStreamSync(context, inputStream, cacheKey), close ? () -> closeQuietly(inputStream) : null);
+    // App can override {@link Context#getMainLooper()} to support lottie view on per-window ui thread.
+    Looper uiLooper = context != null ? context.getMainLooper() : Looper.getMainLooper();
+    return cache(uiLooper, cacheKey, () -> fromZipStreamSync(context, inputStream, cacheKey), close ? () -> closeQuietly(inputStream) : null);
   }
 
   /**
@@ -715,20 +756,30 @@ public class LottieCompositionFactory {
     return null;
   }
 
+  @Deprecated
+  private static LottieTask<LottieComposition> cache(
+      @Nullable final String cacheKey, Callable<LottieResult<LottieComposition>> callable, @Nullable Runnable onCached) {
+    return cache(Looper.getMainLooper(), cacheKey, callable, onCached);
+  }
+
   /**
    * First, check to see if there are any in-progress tasks associated with the cache key and return it if there is.
    * If not, create a new task for the callable.
    * Then, add the new task to the task cache and set up listeners so it gets cleared when done.
    */
-  private static LottieTask<LottieComposition> cache(@Nullable final String cacheKey, Callable<LottieResult<LottieComposition>> callable,
-      @Nullable Runnable onCached) {
+  private static LottieTask<LottieComposition> cache(
+      final Looper uiLooper, @Nullable final String cacheKey, Callable<LottieResult<LottieComposition>> callable, @Nullable Runnable onCached) {
     LottieTask<LottieComposition> task = null;
     final LottieComposition cachedComposition = cacheKey == null ? null : LottieCompositionCache.getInstance().get(cacheKey);
     if (cachedComposition != null) {
-      task = new LottieTask<>(cachedComposition);
+      task = new LottieTask<>(uiLooper, cachedComposition);
     }
-    if (cacheKey != null && taskCache.containsKey(cacheKey)) {
-      task = taskCache.get(cacheKey);
+    if (cacheKey != null) {
+      LottieTask<LottieComposition> cachedTask = taskCache.get(cacheKey);
+      // Only reuse the task if the Looper matches!
+      if (cachedTask != null && cachedTask.getLooper() == uiLooper) {
+        task = cachedTask;
+      }
     }
     if (task != null) {
       if (onCached != null) {
@@ -737,7 +788,7 @@ public class LottieCompositionFactory {
       return task;
     }
 
-    task = new LottieTask<>(callable);
+    task = new LottieTask<>(uiLooper, callable);
     if (cacheKey != null) {
       AtomicBoolean resultAlreadyCalled = new AtomicBoolean(false);
       task.addListener(result -> {
